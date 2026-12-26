@@ -1103,6 +1103,15 @@ impl Youtube {
                 (tracks, 0.0)
             }
             "play_id" => {
+                if let Some(shorts) = args["shorts"].as_array() {
+                    let mut seen = HashSet::new();
+                    let tracks = shorts.iter().filter_map(|item| {
+                        let track: Track = serde_json::from_value(item.clone()).ok()?;
+                        (valid_id(&track.id) && seen.insert(track.id.clone())).then_some(track)
+                    }).take(6).collect();
+                    let (started, _) = self.play_track_list(lock, tracks, 0, false, false).await?;
+                    return Ok(json!(started));
+                }
                 let id = text(&args["id"]);
                 let id = video_id(&id)
                     .or_else(|| valid_id(&id).then_some(id))
@@ -2325,6 +2334,50 @@ fn describe(track: &Track) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn shorts_selection_has_a_finite_queue_even_with_radio_enabled() {
+        let resolving = Arc::new(Notify::new());
+        let host = Host::new(
+            Arc::new({
+                let resolving = resolving.clone();
+                move |method, _| {
+                    let resolving = resolving.clone();
+                    Box::pin(async move {
+                        if method == "network" {
+                            resolving.notify_one();
+                            std::future::pending::<()>().await;
+                        }
+                        Ok(json!({}))
+                    })
+                }
+            }),
+            std::env::temp_dir().join("jarvis-yt-shorts-queue-test"),
+        );
+        let yt = Arc::new(Youtube::new(host));
+        let playback = tokio::spawn({
+            let yt = yt.clone();
+            async move {
+                yt.command("play_id", &json!({"shorts": [
+                    {"ID": "first_short"},
+                    {"ID": "other_short"},
+                    {"ID": "other_short"},
+                    {"ID": "invalid"},
+                ]})).await
+            }
+        });
+        tokio::time::timeout(Duration::from_secs(2), resolving.notified()).await.unwrap();
+        {
+            let mut state = yt.state.lock().unwrap();
+            assert!(state.playlist);
+            assert_eq!(state.track.id, "first_short");
+            assert_eq!(state.advance_queue().unwrap().id, "other_short");
+            assert!(state.advance_queue().is_none());
+        }
+        assert_eq!(yt.command("next", &Value::Null).await.unwrap_err(), "В очереди ничего нет");
+        yt.stop().await;
+        assert!(playback.await.unwrap().is_err());
+    }
 
     #[test]
     fn a_core_without_paging_gets_the_whole_list() {
